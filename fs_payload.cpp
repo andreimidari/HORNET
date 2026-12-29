@@ -8,6 +8,7 @@
 #include <openssl/rand.h>
 #include <cstdint>
 #include <stdexcept>
+#include "forwarding_segment.h"
 
 
 namespace{
@@ -47,6 +48,34 @@ namespace{
         Key key{};
         memcpy(key.data(), hash.data(), key.size());
         return key;
+    }
+
+    void XorCtr(const Key& key, FSPayload& payload){
+        const PayloadBytes in = Flatten(payload);
+        PayloadBytes out{};
+        constexpr std::array<std::uint8_t, 16> kZeroIv{};
+
+        CipherCtxPtr ctx(EVP_CIPHER_CTX_new(), &EVP_CIPHER_CTX_free);
+
+        if(!ctx){
+            throw std::runtime_error("EVP_CIPHER_CTX_new failed");
+        }
+
+        if(EVP_EncryptInit_ex(ctx.get(), EVP_aes_128_ctr(), nullptr, key.data(), kZeroIv.data()) != 1){
+            throw std::runtime_error("EVP_EncryptInit_ex failed");
+        }
+
+        int out_len {0};
+        if(EVP_EncryptUpdate(ctx.get(), out.data(), &out_len, in.data(), static_cast<int>(in.size())) != 1){
+            throw std::runtime_error("EVP_EncryptUpdate failed");
+        }
+
+        int final_len {0};
+        if(EVP_EncryptFinal_ex(ctx.get(), out.data() + out_len, &final_len) != 1 || out_len + final_len != static_cast<int>(in.size())){
+            throw std::runtime_error("EVP_EncryptFinal_ex failed");
+        }
+
+        Unflatten(out, payload);
     }
 }
 
@@ -98,5 +127,24 @@ void ADD_FS(FSPayload& payload, const FS& fs, const HopSecret& s){
 }
 
 std::optional<std::vector<FS>> RETRIEVE_FSES(FSPayload& payload, std::span<const HopSecret> hop_secrets){
-    return std::nullopt; //TODO: implement next
+    if(hop_secrets.size() > kMaxPathLength) return std::nullopt;
+
+    std::vector<FS> result(hop_secrets.size());
+
+    for(std::size_t i{hop_secrets.size()}; i > 0; --i){
+        const std::size_t hop = i - 1;
+
+        const Key key = derive_prg_key(hop_secrets[hop]);
+        XorCtr(key, payload);
+
+        result[hop] = payload[hop].fs;
+        //TODO: check payload[hop].mac here
+
+        for(std::size_t j{0}; j < kMaxPathLength - 1; ++j){
+            payload[j] = payload[j + 1];
+        }
+        payload[kMaxPathLength - 1] = FSBlock{};
+    }
+
+    return result;
 }
