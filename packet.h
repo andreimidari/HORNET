@@ -44,5 +44,5 @@ class DataPacket {
         DataPacket();
         ~DataPacket();
         DataPacket(DataPacket&&) noexcept;
-        auto operator=(DataPacket&&) noexcept -> DataPacket&;
+        auto operator=(DataPacket&&) noexcept -> DataPacket;
 };
