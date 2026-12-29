@@ -1,0 +1,102 @@
+#include "fs_payload.h"
+
+#include <cstring>
+#include <memory>
+#include <cstddef>
+#include <array>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+#include <cstdint>
+#include <stdexcept>
+
+
+namespace{
+    using CipherCtxPtr =
+        std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)>;
+
+    using PayloadBytes = std::array<uint8_t, kFSPayloadSize>;
+
+    PayloadBytes Flatten(const FSPayload& payload){
+        PayloadBytes bytes{};
+        for(std::size_t i{0}; i < kMaxPathLength; ++i){
+            const std::size_t offset = i * kFSBlockSize;
+            memcpy(bytes.data() + offset, payload[i].fs.data(), payload[i].fs.size());
+            memcpy(bytes.data() + offset + payload[i].fs.size(), payload[i].mac.data(), payload[i].mac.size());
+        }
+        return bytes;
+    }
+
+    void Unflatten(const PayloadBytes& out, FSPayload& payload){
+        for(std::size_t i{0}; i < kMaxPathLength; ++i){
+            const std::size_t offset = i * kFSBlockSize;
+            memcpy(payload[i].fs.data(), out.data() + offset, payload[i].fs.size());
+            memcpy(payload[i].mac.data() , out.data() + offset + payload[i].fs.size(), payload[i].mac.size());
+        }
+
+    }
+
+    Key derive_prg_key(const HopSecret& s){
+        std::array<std::uint8_t, EVP_MAX_MD_SIZE> hash{};
+        unsigned int hash_len {0};
+
+        if(EVP_Digest(s.data(), s.size(), hash.data(), &hash_len, EVP_sha256(), nullptr) != 1
+            || hash_len < Key{}.size()){
+            throw std::runtime_error("EVP_Digest SHA256 failed");
+        }
+
+        Key key{};
+        memcpy(key.data(), hash.data(), key.size());
+        return key;
+    }
+}
+
+
+
+FSPayload INIT_FS_PAYLOAD(){
+    FSPayload payload{};
+    for(auto& block : payload){
+        if(RAND_bytes(block.fs.data(), static_cast<int>(block.fs.size())) != 1 ||
+            RAND_bytes(block.mac.data(), static_cast<int>(block.mac.size())) != 1){
+                throw std::runtime_error("RAND_bytes failed");
+            }
+    }
+    return payload;
+}
+
+void ADD_FS(FSPayload& payload, const FS& fs, const HopSecret& s){
+    for(std::size_t i{kMaxPathLength - 1}; i > 0; --i){
+        payload[i] = payload[i - 1];
+    }
+    payload[0] = FSBlock{.fs=fs, .mac={}}; //TODO: fill real MAC later
+
+    const Key key = derive_prg_key(s);
+    const PayloadBytes plain = Flatten(payload);
+    PayloadBytes out{};
+
+    constexpr std::array<std::uint8_t, 16> kZeroIv{};
+    CipherCtxPtr ctx(EVP_CIPHER_CTX_new(), &EVP_CIPHER_CTX_free);
+
+    if(!ctx){
+        throw std::runtime_error("EVP_CIPHER_CTX_new failed");
+    }
+
+    if(EVP_EncryptInit_ex(ctx.get(), EVP_aes_128_ctr(), nullptr, key.data(), kZeroIv.data()) != 1){
+        throw std::runtime_error("EVP_EncryptInit_ex failed");
+    }
+
+    int out_len {0};
+    if(EVP_EncryptUpdate(ctx.get(), out.data(), &out_len, plain.data(), static_cast<int>(plain.size())) != 1){
+        throw std::runtime_error("EVP_EncryptUpdate failed");
+    }
+
+    int final_len {0};
+    if(EVP_EncryptFinal_ex(ctx.get(), out.data() + out_len, &final_len) != 1 || out_len + final_len != static_cast<int>(plain.size())){
+        throw std::runtime_error("EVP_EncryptFinal_ex failed");
+    }
+
+    Unflatten(out, payload);
+}
+
+std::optional<std::vector<FS>> RETRIEVE_FSES(FSPayload& payload, std::span<const HopSecret> hop_secrets){
+    return std::nullopt; //TODO: implement next
+}
